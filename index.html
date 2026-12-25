@@ -1,12 +1,18 @@
 <!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Stride · Pad remote</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#101415;color:#fafbf6;font:15px system-ui}main{max-width:460px;margin:auto;padding:24px 18px}header,section,nav{display:flex;align-items:center;justify-content:space-between;gap:10px}header{font-size:25px;font-weight:800;letter-spacing:-1px}i{color:#c4ff61}button{font:bold 16px system-ui;border:0;border-radius:18px;padding:15px;color:inherit;background:#303738;cursor:pointer;touch-action:manipulation}header button{font-size:14px}button:disabled{opacity:.43}small,label{color:#b6c1bf;letter-spacing:1px;font-size:12px}article{background:#1d2425;border-radius:30px;margin:18px 0;padding:22px;text-align:center}figure{margin:14px auto;width:226px;height:226px;border-radius:50%;background:conic-gradient(from 225deg,#c4ff61 var(--a,0deg),#394241 0 270deg,transparent 0);padding:9px}figure div{border-radius:50%;background:#1d2425;height:100%;display:grid;align-content:center}strong{font:650 72px system-ui;letter-spacing:-4px;font-variant-numeric:tabular-nums}b{display:block;font-size:21px;margin-top:5px}section div{flex:1}section div+div{border-left:1px solid #404746}nav button{flex:1;font-size:24px}#start,#stop{font-size:19px;padding:21px 8px;color:#111;background:#c4ff61}#stop{background:#ff7569}nav{margin:12px 0}p{line-height:1.45;color:#c4ccca}p{overflow-wrap:anywhere}#msg{color:#c4ff61}footer{text-align:center}input{accent-color:#c4ff61}details{line-height:1.5;color:#b6c1bf;margin:18px 0}
-</style><main><header><span><i>///</i> Stride <small>v3</small></span><button id="link">Connect pad</button></header>
+</style><main><header><span><i>///</i> Stride <small>v3.1</small></span><button id="link">Connect pad</button></header>
+<button id="inspect" style="width:100%;margin-top:14px;font-size:14px">Read pad info only</button>
+<pre id="info" hidden style="white-space:pre-wrap;overflow-wrap:anywhere;background:#1d2425;padding:16px;border-radius:16px"></pre>
 <article><section><small id="mode">FREEPI · OFFLINE</small><small id="bat">YQ-N3816</small></section>
 <figure id="dial"><div><small>SPEED</small><strong id="speed">—</strong><small>km/h</small></div></figure>
 <section><div><small>TIME</small><b id="clock">—</b></div><div><small>KM</small><b id="dist">—</b></div><div><small>KCAL</small><b id="cal">—</b></div></section></article>
 <nav><button id="minus" aria-label="Slower">−</button><small id="step">SPEED LOCKED</small><button id="plus" aria-label="Faster">+</button></nav>
 <nav><button id="start">Start</button><button id="stop">■ Stop</button></nav>
+<div id="question" hidden style="background:#28302f;padding:14px;border-radius:14px">
+<strong style="font:650 17px system-ui;letter-spacing:0">Starting speed unknown</strong>
+<p>Keep the belt empty and the power switch in reach. Bluetooth Stop may fail. Start the belt now?</p>
+<section><button id="cancel">Cancel</button><button id="approve">Confirm start</button></section></div>
 <p id="msg" role=status>Disconnect nRF Connect first. On iPhone, open this page in Bluefy.</p>
 <details open><summary>Pad diagnostics</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere" id="log"></pre></details><p id="range">Live speed changes are locked. The pad reported 4–20 km/h, outside its listed range.</p>
 <details open><summary>Before starting</summary>Keep the belt clear and stay beside the physical switch. Bluetooth may drop and the belt may keep moving. Keep this page visible. Use the switch if Stop fails.</details>
@@ -14,7 +20,19 @@
 <script>
 const $=id=>document.getElementById(id), say=s=>$('msg').textContent=s
 let dev,cp,sim=false,ready=false,busy=false,v=null,t=0,d=0,pending,last=0,epoch=0,connecting=false
+let asking=false,expiry=0,inspectOnly=false
+function cancelStart(){
+ asking=false
+ clearTimeout(expiry)
+ $('question').hidden=true
+}
+function currentZero(){
+ return ready&&!busy&&!attempted&&v===0&&Date.now()-last<=3500&&!document.hidden
+}
 function draw(){
+ if(asking&&!currentZero()){cancelStart();log('Reading changed or expired. Start cancelled.');say('Start cancelled. No Start sent.')}
+ $('inspect').disabled=!!dev||connecting||sim
+ $('approve').disabled=!asking||!currentZero()
 $('speed').textContent=v==null?'—':v.toFixed(1)
 $('dial').style.setProperty('--a',Math.min(270,v*45)+'deg')
 $('mode').textContent=sim?'DEMO · SIMULATED':ready?'ESANGAUDIO · LIVE':'FREEPI · OFFLINE'
@@ -22,7 +40,7 @@ $('link').disabled=sim||connecting
 $('link').textContent=connecting?'Pairing…':dev?.gatt?.connected?'Disconnect':'Connect pad'
 $('demo').disabled=!!dev||connecting
 $('demo').textContent=sim?'Exit demo':'Try demo'
-$('start').disabled=attempted||busy||!(sim||ready)||v!==0||(!sim&&Date.now()-last>3500)
+$('start').disabled=asking||attempted||busy||!(sim||ready)||v!==0||(!sim&&Date.now()-last>3500)
 $('stop').disabled=!(sim||cp)
 $('minus').disabled=!sim||v<=1
 $('plus').disabled=!sim||!v||v>=6
@@ -33,7 +51,7 @@ function time(s){$('clock').textContent=Math.floor(s/60)+':'+String(s%60).padSta
 let attempted=false,watch=0
 function log(s){let l=$('log');l.textContent=[new Date().toLocaleTimeString()+' '+s,...(l.textContent||'').split('\n')].slice(0,12).join('\n')}
 function hex(x){return Array.from({length:x.byteLength},(_,i)=>x.getUint8(i).toString(16).padStart(2,'0')).join(' ')}
-function reset(){attempted=false;clearTimeout(watch);epoch++;pending?.fail(Error('Disconnected. Check the belt.'));let old=dev;dev=cp=v=null;ready=busy=connecting=sim=false;try{old?.gatt?.disconnect()}catch{};last=t=d=0;for(let k of ['clock','dist','cal'])$(k).textContent='—';draw()}
+function reset(){cancelStart();inspectOnly=false;attempted=false;clearTimeout(watch);epoch++;pending?.fail(Error('Disconnected. Check the belt.'));let old=dev;dev=cp=v=null;ready=busy=connecting=sim=false;try{old?.gatt?.disconnect()}catch{};last=t=d=0;for(let k of ['clock','dist','cal'])$(k).textContent='—';draw()}
 $('demo').onclick=()=>{if(sim){reset();say('Demo closed.');return}sim=true;v=0;say('Demo only. No Bluetooth commands are sent.');draw()}
 setInterval(()=>{if(sim){if(v){t++;d+=v/3600}time(t);$('dist').textContent=d.toFixed(2);$('cal').textContent=Math.round(d*50)}else if(v!==null&&Date.now()-last>3500){v=null;say('Speed signal lost. Check the belt and use the physical switch if needed.')}draw()},1000)
 function data(x){
@@ -54,9 +72,16 @@ let finish=e=>{if(pending!==p)return;clearTimeout(timer);pending=null;e?reject(e
 let p=pending={op:a[0],fail:finish},timer=setTimeout(()=>finish(Error('No confirmation. Check the belt and use the power switch.')),3000)
 Promise.resolve().then(()=> (c.writeValueWithoutResponse||c.writeValue).call(c,new Uint8Array(a))).catch(e=>finish(Error(detail(e))))
 })}
-$('link').onclick=async()=>{
+$('link').onclick=()=>connect(false)
+$('inspect').onclick=()=>connect(true)
+async function connect(readOnly){
+if(connecting||sim)return
 if(dev){if(v!==0&&!confirm('Disconnecting may leave the belt moving. Is the belt stopped?'))return;reset();say('Disconnected.');return}
 if(!navigator.bluetooth)return say('Open this link in Bluefy on iPhone and allow Bluetooth.')
+inspectOnly=readOnly
+$('info').hidden=true
+$('info').textContent=''
+$('log').textContent=''
 connecting=true;draw();let id=++epoch
 let stage='Device picker'
 function step(name){if(id!==epoch)throw Error('Disconnected');stage=name;say(name+'…')}
@@ -67,11 +92,41 @@ try{return await obj[method](n)}catch(second){throw Error(detail(first)+' / '+de
 }}
 step('Select EsangAudio')
 try{
-dev=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:[uuid(0x1826)]})
+dev=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:readOnly?[uuid(0x180a),uuid(0x1826)]:[uuid(0x1826)]})
 if(!dev||dev.name?.trim()!=='EsangAudio')throw Error('Choose EsangAudio only.')
 step('Bluetooth connection')
-dev.addEventListener('gattserverdisconnected',()=>{if(epoch===id){reset();say(stage+' · Disconnected. Check the belt and physical switch.')}},{once:true})
+dev.addEventListener('gattserverdisconnected',()=>{if(epoch===id){log(stage+' disconnected');reset();say(stage+' · Disconnected. Check the belt and physical switch.')}},{once:true})
 let server=await dev.gatt.connect()
+if(readOnly){
+ step('Reading device information')
+ const info=$('info')
+ info.hidden=false
+ info.textContent='READ ONLY  /  EsangAudio'
+ for(const [svc,items] of [
+ [0x180a,[[0x2a29,'Manufacturer'],[0x2a24,'Model'],[0x2a26,'Firmware']]],
+ [0x1826,[[0x2acc,'Features'],[0x2ad4,'Range'],[0x2ad3,'Training']]]]){
+ let service
+ try{service=await lookup(server||dev.gatt,'getPrimaryService',svc)}
+ catch(e){if(id!==epoch)return;info.textContent+='\n'+svc.toString(16)+' unavailable';continue}
+ for(const [key,label] of items){
+ if(id!==epoch)return
+ let value
+ try{
+ const ch=await lookup(service,'getCharacteristic',key)
+ const bytes=await ch.readValue()
+ value=hex(bytes)
+ if(svc===0x180a){
+ const str=Array.from({length:bytes.byteLength},(_,i)=>String.fromCharCode(bytes.getUint8(i))).join('').replace(/\0/g,'').trim()
+ if(/^[ -~]+$/.test(str))value=str
+ }
+ }catch(e){value='unavailable'}
+ if(id!==epoch)return
+ info.textContent+='\n'+label+'  '+(value||'empty')
+ }
+ }
+ if(id===epoch){reset();say('Read-only check finished. Disconnected without sending control commands.')}
+ return
+}
 step('Fitness service 1826')
 let s=await lookup(server||dev.gatt,'getPrimaryService',0x1826)
 step('Control point 2AD9')
@@ -85,24 +140,37 @@ for(let [key,label] of [[0x2ada,'Machine'],[0x2ad3,'Training']]){
 try{
 step(label+' status')
 let ch=await lookup(s,'getCharacteristic',key)
-ch.addEventListener('characteristicvaluechanged',e=>{if(id===epoch)log(label+' '+hex(e.target.value))})
+ch.addEventListener('characteristicvaluechanged',e=>{if(id===epoch){log(label+' '+hex(e.target.value));if(key===0x2ada&&[3,255].includes(e.target.value.getUint8(0))){cancelStart();attempted=true;draw();say('Safety stop or control lost. Check the physical switch.')}}})
 if(key===0x2ad3&&ch.readValue)log(label+' '+hex(await ch.readValue()))
 await ch.startNotifications()
 }catch(e){log(label+' unavailable: '+detail(e))}
 }
 step('Request control 00');cp=c;await send(0);if(id!==epoch)return;stage='Live session';ready=true;connecting=false;say('Control granted. Start requires a live zero speed reading.');draw()
-}catch(e){if(id===epoch){reset();say(stage+' · '+detail(e))}}}
+}catch(e){if(id===epoch){log(stage+' failed');reset();say(stage+' · '+detail(e))}}}
 async function motor(run){
 if(sim){v=run?1:0;draw();return}
-if(run&&(attempted||!ready||busy||v!==0||Date.now()-last>3500||!confirm('The starting speed is unknown. Stand off the empty belt with the power switch in reach. Start now?')))return
+if(inspectOnly||!cp)return
+if(run&&(!asking||!currentZero())){cancelStart();draw();return}
+cancelStart()
 if(run&&(Date.now()-last>3500||v!==0)){say('Speed reading expired during confirmation. No Start sent.');return}
 if(!run&&pending){if(pending.op===8)return;pending.fail(Error('Cancelled'))}
 clearTimeout(watch);if(run)attempted=true;log(run?'Start requested':'Stop requested');let id=epoch;busy=true;draw();say(run?'Starting…':'Stopping… Use the switch if the belt keeps moving.')
 try{await (run?send(7):send(8,1));if(epoch===id){v=null;say(run?'Start acknowledged. Waiting for speed data.':'Stop acknowledged. Verify the belt has stopped.')
 if(run)watch=setTimeout(()=>{if(epoch!==id)return
-let result=v===null||Date.now()-last>3500?'No fresh speed reading':v===0?'Still reporting 0 km/h':'Reported speed '+v+' km/h'
+let result=v===null||Date.now()-last>3500?'No fresh speed reading':v===0?'Start acknowledged, still reporting 0 km/h. Do not retry':'Reported speed '+v+' km/h'
 log(result);say(result+'. Verify the belt. Start locked for this connection.')},8000)}}catch(e){if(id===epoch&&e.message!=='Cancelled')say(e.message+' Check the physical switch.')}finally{if(id===epoch&&!pending){busy=false;draw()}}}
-$('start').onclick=()=>motor(true);$('stop').onclick=()=>motor(false)
+$('start').onclick=()=>{
+ if(sim)return motor(true)
+ if(asking||!currentZero())return
+ asking=true
+ $('question').hidden=false
+ expiry=setTimeout(()=>{if(asking){cancelStart();say('Confirmation expired. No Start sent.');draw()}},30000)
+ draw()
+}
+$('cancel').onclick=()=>{cancelStart();say('Cancelled. No Start sent.');draw()}
+$('approve').onclick=()=>motor(true)
+$('stop').onclick=()=>motor(false)
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&asking){cancelStart();say('Start cancelled. No Start sent.');draw()}})
 for(let [k,n] of [['minus',-1],['plus',1]])$(k).onclick=()=>{if(sim&&v){v=Math.max(1,Math.min(6,Math.round(v*10+n)/10));draw()}}
 draw()
 </script></html>
